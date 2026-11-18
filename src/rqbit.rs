@@ -7,6 +7,9 @@ use std::path::Path;
 
 pub const DEFAULT_API: &str = "http://127.0.0.1:3030";
 
+/// Where the engine listens for peers, first choice first.
+const LISTEN_PORTS: [u16; 4] = [41020, 41021, 41022, 41023];
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -110,6 +113,9 @@ pub struct TorrentStats {
     pub error: Option<String>,
     #[serde(default)]
     pub live: Option<LiveStats>,
+    /// Bytes of each file that are on disk, in the torrent's file order.
+    #[serde(default)]
+    pub file_progress: Vec<u64>,
 }
 
 impl TorrentStats {
@@ -426,15 +432,36 @@ pub fn start_embedded_engine(download_dir: &Path, api_url: &str) -> Result<Embed
             use librqbit::http_api::{HttpApi, HttpApiOptions};
             use librqbit::{Api, Session, SessionOptions, SessionPersistenceConfig};
 
-            let opts = SessionOptions {
+            let opts = |port: Option<u16>| SessionOptions {
                 // Remember torrents across restarts, so unfinished downloads pick
                 // up where they left off instead of vanishing when torflix quits.
-                persistence: Some(SessionPersistenceConfig::Json { folder: Some(session_dir) }),
+                persistence: Some(SessionPersistenceConfig::Json { folder: Some(session_dir.clone()) }),
                 // Record which pieces are done, so a resume doesn't re-hash every file first.
                 fastresume: true,
+                // Without a listening port no peer can connect to us: only the
+                // ones we dial ourselves ever send anything, and a swarm of
+                // a handful of seeders mostly reaches out rather than waits to
+                // be found. The port is announced to trackers and the DHT, and
+                // forwarded through the router by UPnP where it allows that.
+                listen: port.map(|port| librqbit::ListenerOptions {
+                    listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+                    enable_upnp_port_forwarding: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
-            let session = match Session::new_with_opts(download_dir, opts).await {
+            // A port of our own, so peers that knew us last time find us again;
+            // the next few if it's taken, then any free one, then none at all
+            // rather than no engine.
+            let ports = LISTEN_PORTS.map(Some).into_iter().chain([Some(0), None]);
+            let mut session = Err(anyhow!("no listen port tried"));
+            for port in ports {
+                session = Session::new_with_opts(download_dir.clone(), opts(port)).await;
+                if session.is_ok() {
+                    break;
+                }
+            }
+            let session = match session {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = ready_tx.send(Err(format!("rqbit session error: {e:#}")));

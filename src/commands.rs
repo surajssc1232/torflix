@@ -97,6 +97,21 @@ impl Command {
             .filter(|c| c.name().starts_with(&typed))
             .collect()
     }
+
+    /// What Tab turns the typed command into: as far as every match agrees,
+    /// or the first match when they agree no further than what's typed. A
+    /// command that takes a word after it gets the space for it.
+    pub fn complete(input: &str) -> Option<String> {
+        let matches = Command::suggest(input);
+        let first = *matches.first()?;
+        let typed = input.trim_start().to_ascii_lowercase();
+        let shared = matches.iter().skip(1).fold(first.name().to_string(), |common, c| {
+            common.chars().zip(c.name().chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect()
+        });
+        let pick = if matches.len() == 1 || shared.len() <= typed.len() { first } else { return Some(shared) };
+        let arg = if pick == Command::Watchlist { " " } else { "" };
+        Some(format!("{}{arg}", pick.name()))
+    }
 }
 
 #[cfg(test)]
@@ -128,5 +143,16 @@ mod tests {
         assert_eq!(Command::suggest("/TV"), vec![Command::Tv]);
         assert!(Command::suggest("/history extra").is_empty());
         assert!(Command::suggest("dune").is_empty());
+    }
+
+    #[test]
+    fn tab_completes() {
+        assert_eq!(Command::complete("/tid").as_deref(), Some("/tidy"));
+        // /history and /help agree on nothing past "/h": the first one it is.
+        assert_eq!(Command::complete("/h").as_deref(), Some("/history"));
+        assert_eq!(Command::complete("/TV").as_deref(), Some("/tv"));
+        assert_eq!(Command::complete("/let").as_deref(), Some("/letterboxd "));
+        assert_eq!(Command::complete("/nope"), None);
+        assert_eq!(Command::complete("dune"), None);
     }
 }

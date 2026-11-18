@@ -8,12 +8,10 @@ mod letterboxd;
 mod omdb;
 mod picker;
 mod playing;
-mod posters;
 mod progress;
 mod rqbit;
 mod search;
 mod signals;
-mod sixel;
 mod stremio;
 mod term;
 mod tv;
@@ -127,8 +125,6 @@ fn main() -> Result<()> {
     signals::listen();
 
     enable_raw_mode()?;
-    // Before anything else reads stdin: the terminal answers on it.
-    app.caps = term::probe();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
@@ -189,56 +185,6 @@ fn say(msg: &str) {
     let _ = writeln!(io::stdout(), "{msg}");
 }
 
-/// Write the covers the frame left room for.
-///
-/// ratatui only sends the cells that changed, so a picture written over empty
-/// cells stays put between frames and only the ones that moved, arrived or
-/// went away are written again. Popups are the exception: they draw text
-/// across the grid, so the screen is repainted from scratch while one is up
-/// and the pictures come back when it closes.
-/// Answers whether the screen was thrown away and wants drawing again now.
-fn flush_images(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut App,
-) -> Result<bool> {
-    let wanted: Vec<app::Placed> = std::mem::take(&mut app.frame_images.borrow_mut());
-    if app.overlay_up() {
-        if !app.shown_images.is_empty() {
-            terminal.clear()?;
-            app.shown_images.clear();
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    // A picture that is no longer wanted, or has moved, leaves a hole the
-    // frame below it doesn't know to fill.
-    let stale = app
-        .shown_images
-        .iter()
-        .any(|was| !wanted.iter().any(|now| now == was));
-    if stale {
-        terminal.clear()?;
-        app.shown_images.clear();
-        return Ok(true);
-    }
-    let fresh: Vec<&app::Placed> = wanted
-        .iter()
-        .filter(|now| !app.shown_images.contains(now))
-        .collect();
-    if !fresh.is_empty() {
-        let out = terminal.backend_mut();
-        for img in fresh {
-            if let posters::Art::Sixel(data) = &img.data.art {
-                // Put the cursor on the cover's top-left cell and draw.
-                write!(out, "\x1b[{};{}H{}", img.row, img.col, data)?;
-            }
-        }
-        out.flush()?;
-    }
-    app.shown_images = wanted;
-    Ok(false)
-}
-
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     loop {
         while let Ok(msg) = app.status_rx.try_recv() {
@@ -261,12 +207,6 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
 
         app.tick = app.tick.wrapping_add(1);
         terminal.draw(|f| ui::draw(f, app))?;
-        // A cover that moved takes the whole screen with it; draw it back
-        // straight away rather than leaving a gap until the next tick.
-        if flush_images(terminal, app)? {
-            terminal.draw(|f| ui::draw(f, app))?;
-            flush_images(terminal, app)?;
-        }
 
         let ready = match term::wait_for_key(Duration::from_millis(250)) {
             Ok(Some(ready)) => ready,
@@ -327,28 +267,52 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                         _ => {}
                     }
                 }
+                // Outside anything being typed into, `/` goes to the search box
+                // and `:` to the commands, from whichever screen this is.
+                let typing = match app.view {
+                    View::Home => app.home_focus == HomeFocus::Search,
+                    View::SearchResults => app.search_filter_active,
+                    View::Tv => true, // `/` filters the channels
+                    View::AddInput | View::PickFolder | View::ConfirmDelete | View::ConfirmQuit => true,
+                    _ => false,
+                };
+                if !typing && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+                    match key.code {
+                        KeyCode::Char('/') => {
+                            // From the results, the search they came from, to change.
+                            let keep = if app.view == View::SearchResults { app.search_query.clone() } else { String::new() };
+                            app.focus_search(&keep);
+                            continue;
+                        }
+                        KeyCode::Char(':') => {
+                            app.focus_search("/");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let n_rows = app.rows_snapshot().len();
                 match app.view {
+                    // The list under the search box. Keys are commands here, vim's
+                    // way; typing starts with `/`.
                     View::Home if app.home_focus == HomeFocus::Browse => match key.code {
-                        KeyCode::Up => app.home_move(-(app.grid_cols.get() as isize)),
-                        KeyCode::Down => app.home_move(app.grid_cols.get() as isize),
-                        KeyCode::Left => app.home_move(-1),
-                        KeyCode::Right => app.home_move(1),
-                        KeyCode::Enter => app.open_home_selected(),
+                        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => app.home_move(-1),
+                        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right => app.home_move(1),
+                        KeyCode::PageUp => app.home_move(-10),
+                        KeyCode::PageDown => app.home_move(10),
+                        KeyCode::Home | KeyCode::Char('g') => app.home_selected = 0,
+                        KeyCode::End | KeyCode::Char('G') => {
+                            app.home_selected = app.home_items().len().saturating_sub(1);
+                        }
+                        KeyCode::Enter | KeyCode::Char('l') => app.open_home_selected(),
                         KeyCode::Tab => app.home_next_list(),
                         KeyCode::Char('f') => app.toggle_favorite(),
                         KeyCode::Char('d') => app.download_catalog_selected(false),
                         KeyCode::Char('D') => app.download_catalog_selected(true),
-                        KeyCode::Esc => app.home_focus = HomeFocus::Search,
-                        // Anything else typed belongs in the search box, so go back to it.
-                        KeyCode::Char(c) => {
-                            app.home_focus = HomeFocus::Search;
-                            app.search_query.push(c);
+                        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.toggle_search_source();
                         }
-                        KeyCode::Backspace => {
-                            app.home_focus = HomeFocus::Search;
-                            app.search_query.pop();
-                        }
+                        KeyCode::Char('q') => app.request_quit(),
                         _ => {}
                     },
                     View::Home => {
@@ -361,19 +325,21 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                                 app.toggle_search_source();
                             }
                             KeyCode::Backspace => { app.search_query.pop(); }
+                            // Clears what's typed, and from an empty box back to the list.
+                            KeyCode::Esc if app.search_query.is_empty() => {
+                                app.focus_browse();
+                            }
                             KeyCode::Esc => app.search_query.clear(),
                             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 app.search_query.clear();
                             }
-                            // Tab goes to downloads — Tab never appears in a search query
-                            KeyCode::Tab => {
-                                app.view = View::Torrents;
-                                app.status = "a: add magnet/URL  Enter: files  Space: pause  q: quit".into();
-                            }
-                            // q quits when the search bar is empty, otherwise types into it
-                            KeyCode::Char('q') if app.search_query.is_empty() => {
-                                app.request_quit();
-                            }
+                            // Tab finishes a command, or goes into the list.
+                            KeyCode::Tab => match commands::Command::complete(&app.search_query) {
+                                Some(done) => app.search_query = done,
+                                None => {
+                                    app.focus_browse();
+                                }
+                            },
                             KeyCode::Char(c) => app.search_query.push(c),
                             _ => {}
                         }
@@ -433,7 +399,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                         } else {
                             // Normal navigation
                             match key.code {
-                                KeyCode::Char('/') => {
+                                // `/` is a new search, as everywhere; this narrows these results.
+                                KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                     app.search_filter_active = true;
                                 }
                                 KeyCode::Esc | KeyCode::Char('h') => {
@@ -487,10 +454,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                         KeyCode::Esc | KeyCode::Char('h') => app.view = View::Home,
                         KeyCode::Char('q') => app.request_quit(),
                         KeyCode::Up | KeyCode::Char('k') => {
-                            app.catalog_move(-(app.grid_cols.get() as isize));
+                            app.catalog_move(-1);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            app.catalog_move(app.grid_cols.get() as isize);
+                            app.catalog_move(1);
                         }
                         KeyCode::Left => app.catalog_move(-1),
                         KeyCode::Right => app.catalog_move(1),
@@ -641,7 +608,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                     View::Files => match key.code {
                         KeyCode::Esc | KeyCode::Char('h') | KeyCode::Backspace => {
                             app.view = View::Torrents;
-                            app.status = "a: add magnet/URL  Enter: files  Space: pause  q: quit".into();
+                            app.status.clear();
                         }
                         KeyCode::Char('q') => app.request_quit(),
                         KeyCode::Up | KeyCode::Char('k') => {

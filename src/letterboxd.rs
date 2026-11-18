@@ -28,12 +28,6 @@ pub struct Rating {
     pub slug: String,
 }
 
-impl Rating {
-    /// "★ 4.2 Letterboxd" — the form the details header shows.
-    pub fn label(&self) -> String {
-        format!("★ {:.1} Letterboxd", self.score)
-    }
-}
 
 #[derive(Serialize, Deserialize, Default)]
 struct Cached {
@@ -154,7 +148,6 @@ mod tests {
         assert_eq!(r.score, 4.37);
         assert_eq!(r.votes, 1_850_420);
         assert_eq!(r.slug, "interstellar");
-        assert_eq!(r.label(), "★ 4.4 Letterboxd");
     }
 
     #[test]

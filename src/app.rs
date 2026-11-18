@@ -1,6 +1,5 @@
 use crate::history::{self, Kind as HistoryKind};
 use crate::letterboxd;
-use crate::posters;
 use crate::omdb;
 use crate::commands::Command as SlashCommand;
 use crate::config::SearchSource;
@@ -63,6 +62,42 @@ pub struct TorrentRow {
     pub name: String,
     pub info_hash: String,
     pub stats: Option<TorrentStats>,
+    /// Where it downloads to and its files, once the engine knows them.
+    pub details: Option<Arc<crate::rqbit::TorrentDetails>>,
+}
+
+/// Where a download sits on the downloads page, in the order drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    Downloading,
+    Starting,
+    Paused,
+    Failed,
+    Done,
+}
+
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Downloading => "downloading",
+            Group::Starting => "starting",
+            Group::Paused => "paused",
+            Group::Failed => "failed",
+            Group::Done => "done",
+        }
+    }
+}
+
+impl TorrentRow {
+    pub fn group(&self) -> Group {
+        match &self.stats {
+            Some(s) if s.finished => Group::Done,
+            Some(s) if s.state == "live" => Group::Downloading,
+            Some(s) if s.state == "paused" => Group::Paused,
+            Some(s) if s.state == "error" => Group::Failed,
+            _ => Group::Starting,
+        }
+    }
 }
 
 #[derive(PartialEq, Clone)]
@@ -113,19 +148,6 @@ pub struct PendingDownload {
     pub target: Option<String>,
     pub label: String,
     pub file_idx: Option<usize>,
-}
-
-/// A picture placed on the screen: where it goes, and which cover it is.
-///
-/// The screen cell is 1-based, as the escape code that moves the cursor wants
-/// it. `key` identifies the cover itself, so a frame that only moved the
-/// selection doesn't cost a redraw of every picture.
-#[derive(Clone, PartialEq)]
-pub struct Placed {
-    pub col: u16,
-    pub row: u16,
-    pub key: u64,
-    pub data: Arc<posters::Poster>,
 }
 
 /// A catalog download waiting for the open title's streams to arrive.
@@ -183,7 +205,6 @@ pub enum Load<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
-    Seasons,
     Episodes,
     Streams,
 }
@@ -367,15 +388,6 @@ pub struct App {
     /// Which of the browse lists the row is showing.
     pub home_list: usize,
     pub home_selected: usize,
-    /// Covers, keyed by url and the cell size they were decoded for.
-    pub posters: Arc<Mutex<HashMap<(String, u16, u16), Load<Option<Arc<posters::Poster>>>>>>,
-    /// What the terminal can draw, settled once at startup.
-    pub caps: crate::term::Caps,
-    /// Pictures the frame being drawn wants written over it, in the order the
-    /// grid laid them out. Filled by the ui, drained by the draw loop.
-    pub frame_images: std::cell::RefCell<Vec<Placed>>,
-    /// The pictures currently on screen, so only what moved is redrawn.
-    pub shown_images: Vec<Placed>,
     /// Watchlist films already being matched to a title, so a film on screen
     /// for many frames is only looked up once.
     resolving: Arc<Mutex<HashSet<String>>>,
@@ -386,8 +398,6 @@ pub struct App {
     /// Covers and ratings being fetched right now, so a screenful of tiles
     /// doesn't open thirty connections at once. The rest start on later frames.
     inflight: Arc<std::sync::atomic::AtomicUsize>,
-    /// Columns the last cover grid drew with, so ↑/↓ can move a whole row.
-    pub grid_cols: std::cell::Cell<usize>,
 
     // Text-input popup
     pub input_purpose: InputPurpose,
@@ -449,7 +459,7 @@ impl App {
             ratings_fetching: Arc::new(Mutex::new(None)),
             status_tx,
             status_rx,
-            status: String::from("a: add magnet/URL  Enter: files  Space: pause  q: quit"),
+            status: String::new(),
             should_quit: false,
             stop_engine_on_quit: false,
             show_help: !help_seen(),
@@ -471,20 +481,15 @@ impl App {
             catalog_selected: 0,
             browse_idx: None,
             details: None,
-            home_focus: HomeFocus::Search,
+            home_focus: HomeFocus::Browse,
             home: Arc::new(Mutex::new(Load::Idle)),
             home_title: String::new(),
             home_list: 0,
             home_selected: 0,
-            posters: Arc::new(Mutex::new(HashMap::new())),
-            caps: crate::term::Caps::default(),
-            frame_images: std::cell::RefCell::new(Vec::new()),
-            shown_images: Vec::new(),
             lb_ratings: Arc::new(Mutex::new(HashMap::new())),
             resolving: Arc::new(Mutex::new(HashSet::new())),
             watchlist_refresh: false,
             inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            grid_cols: std::cell::Cell::new(1),
             input_purpose: InputPurpose::Torrent,
             input_return: View::Torrents,
             pending_download: None,
@@ -510,19 +515,32 @@ impl App {
         let client = self.client.clone();
         let rows = Arc::clone(&self.rows);
         let engine_up = Arc::clone(&self.engine_up);
+        // A torrent's folder and files don't change once it has its file
+        // list, so they are asked for until then and not again.
+        let mut known: HashMap<u64, Arc<crate::rqbit::TorrentDetails>> = HashMap::new();
         thread::spawn(move || loop {
             match client.list() {
                 Ok(list) => {
                     let mut fresh = Vec::with_capacity(list.len());
+                    known.retain(|id, _| list.iter().any(|t| t.id == *id));
                     for t in list {
                         let stats = client.stats(t.id).ok();
+                        if !known.contains_key(&t.id) {
+                            if let Some(d) = client.details(t.id).ok().filter(|d| !d.files.is_empty()) {
+                                known.insert(t.id, Arc::new(d));
+                            }
+                        }
                         fresh.push(TorrentRow {
                             id: t.id,
                             name: t.name.unwrap_or_else(|| t.info_hash.clone()),
                             info_hash: t.info_hash,
                             stats,
+                            details: known.get(&t.id).cloned(),
                         });
                     }
+                    // The downloads page groups them by state, so the cursor
+                    // walks them in the order they are drawn.
+                    fresh.sort_by_key(|r| r.group());
                     *rows.lock().unwrap() = fresh;
                     *engine_up.lock().unwrap() = true;
                 }
@@ -953,17 +971,6 @@ impl App {
             Some(target) => self.download_into(&target, &pending.label, pending.file_idx, dest),
             None => self.wait_for_streams(pending.label, dest),
         }
-    }
-
-    /// True when something is drawn over the screen underneath it. Pictures
-    /// aren't written while one is up: text over a cover would punch a hole in
-    /// it, so the screen is repainted plainly instead.
-    pub fn overlay_up(&self) -> bool {
-        self.show_help
-            || matches!(
-                self.view,
-                View::PickFolder | View::AddInput | View::ConfirmDelete | View::ConfirmQuit
-            )
     }
 
     pub fn picker_move(&mut self, delta: isize) {
@@ -1644,8 +1651,16 @@ impl App {
         true
     }
 
-    /// Move through the covers; `delta` of ±1 steps sideways, ±columns a row.
-    /// Going up off the top row puts the cursor back in the search box.
+    /// `/` from anywhere that isn't typing: the search box on the home
+    /// screen, holding `text` to edit.
+    pub fn focus_search(&mut self, text: &str) {
+        self.close_search_preview();
+        self.search_filter_active = false;
+        self.view = View::Home;
+        self.home_focus = HomeFocus::Search;
+        self.search_query = text.to_string();
+    }
+
     /// Load the watchlist as a row of covers.
     ///
     /// The films arrive as names and years, which is all Letterboxd's pages
@@ -1781,32 +1796,6 @@ impl App {
             .is_ok()
     }
 
-    /// The cover for `url` at this size, starting the fetch the first time it's
-    /// asked for. `None` until it's decoded — the grid draws a placeholder.
-    pub fn poster(&self, url: &str, w: u16, h: u16) -> Option<Arc<posters::Poster>> {
-        let key = (url.to_string(), w, h);
-        {
-            let cache = self.posters.lock().unwrap();
-            match cache.get(&key) {
-                Some(Load::Ready(p)) => return p.clone(),
-                Some(_) => return None, // already on its way, or given up on
-                None => {}
-            }
-        }
-        if !self.start_fetch() {
-            return None;
-        }
-        self.posters.lock().unwrap().insert(key.clone(), Load::Loading);
-        let (slot, busy, url) = (Arc::clone(&self.posters), Arc::clone(&self.inflight), url.to_string());
-        let cell = self.caps.sixel.then_some(self.caps.cell).flatten();
-        thread::spawn(move || {
-            let decoded = posters::load(&url, w, h, cell).map(Arc::new);
-            slot.lock().unwrap().insert(key, Load::Ready(decoded));
-            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        None
-    }
-
     /// Letterboxd's rating for a title on screen, fetched the first time it's
     /// asked for. `None` until it lands — the tile just shows no number yet.
     pub fn rating(&self, imdb_id: &str) -> Option<letterboxd::Rating> {
@@ -1940,7 +1929,8 @@ impl App {
         self.details = Some(Details {
             item,
             meta,
-            pane: if series { Pane::Seasons } else { Pane::Streams },
+            // A series opens on its episodes, every season in one list.
+            pane: if series { Pane::Episodes } else { Pane::Streams },
             season_idx: 0,
             episode_idx: 0,
             streams: Arc::new(Mutex::new(Load::Idle)),
@@ -2027,31 +2017,36 @@ impl App {
             }
         };
         match d.pane {
-            Pane::Seasons => {
-                let next = step(d.season_idx, seasons.len());
-                if next != d.season_idx {
-                    d.season_idx = next;
-                    d.episode_idx = 0;
-                }
-            }
+            // The seasons read as one list, so stepping off the end of one
+            // lands in the next.
             Pane::Episodes => {
-                let len = seasons.get(d.season_idx).map_or(0, |s| s.episodes.len());
-                d.episode_idx = step(d.episode_idx, len);
+                let len = |i: usize| seasons.get(i).map_or(0, |s| s.episodes.len());
+                if down && d.episode_idx + 1 >= len(d.season_idx) {
+                    if let Some(next) = (d.season_idx + 1..seasons.len()).find(|&i| len(i) > 0) {
+                        d.season_idx = next;
+                        d.episode_idx = 0;
+                    }
+                } else if !down && d.episode_idx == 0 {
+                    if let Some(prev) = (0..d.season_idx).rev().find(|&i| len(i) > 0) {
+                        d.season_idx = prev;
+                        d.episode_idx = len(prev) - 1;
+                    }
+                } else {
+                    d.episode_idx = step(d.episode_idx, len(d.season_idx));
+                }
             }
             Pane::Streams => d.stream_selected = step(d.stream_selected, streams),
         }
     }
 
-    /// Tab / Shift+Tab. Series go seasons → episodes → streams; movies only have streams.
+    /// Tab / Shift+Tab. Series go episodes → streams; movies only have streams.
     pub fn details_pane(&mut self, forward: bool) {
         let Some(d) = self.details.as_mut() else { return };
         if !d.item.is_series() {
             return;
         }
         d.pane = match (d.pane, forward) {
-            (Pane::Seasons, true) => Pane::Episodes,
             (Pane::Episodes, true) if d.streams_for.is_some() => Pane::Streams,
-            (Pane::Episodes, false) => Pane::Seasons,
             (Pane::Streams, false) => Pane::Episodes,
             (pane, _) => pane,
         };
@@ -2060,7 +2055,6 @@ impl App {
     pub fn details_enter(&mut self) {
         let Some(pane) = self.details.as_ref().map(|d| d.pane) else { return };
         match pane {
-            Pane::Seasons => self.details_pane(true),
             Pane::Episodes => {
                 if let Some(ep) = self.current_episode() {
                     self.load_streams(ep.season, ep.number);
@@ -2077,7 +2071,7 @@ impl App {
     pub fn details_back(&mut self) {
         let series = self.details.as_ref().map_or(false, |d| d.item.is_series());
         match self.details.as_ref().map(|d| d.pane) {
-            Some(Pane::Streams) | Some(Pane::Episodes) if series => self.details_pane(false),
+            Some(Pane::Streams) if series => self.details_pane(false),
             _ => {
                 // Back to where it was opened from — the covers on the home
                 // screen, a catalog search, history — but never to Details
@@ -2563,7 +2557,7 @@ impl App {
         self.history = history::load();
         self.history_selected = self.history_selected.min(self.history.len().saturating_sub(1));
         self.view = View::History;
-        self.status = "Enter: stream again   d: download   x: remove   Tab/Esc: home".into();
+        self.status.clear();
     }
 
     fn selected_history(&self) -> Option<history::Entry> {
@@ -3203,15 +3197,6 @@ fn pick_match(results: &[MetaItem], name: &str, year: &str) -> Option<MetaItem> 
 fn year_distance(a: &str, b: &str) -> Option<u32> {
     let (a, b) = (a.get(..4)?.parse::<i32>().ok()?, b.get(..4)?.parse::<i32>().ok()?);
     Some(a.abs_diff(b))
-}
-
-pub fn poster_url(item: &MetaItem) -> Option<String> {
-    if let Some(p) = item.poster.as_ref().filter(|p| !p.is_empty()) {
-        return Some(p.clone());
-    }
-    item.id
-        .starts_with("tt")
-        .then(|| format!("https://images.metahub.space/poster/small/{}/img", item.id))
 }
 
 /// Move a torrent's files from `root` into `dest`, keeping the layout the

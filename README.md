@@ -10,32 +10,47 @@ cargo install torflix
 
 ## Demo
 
-```
- ▶ torflix  stream torrents in your terminal           engine: online
- ┌ catalog · Ctrl+P ───────────────────────────────────────────────────┐
- │  › breaking bad s03█                                                │
- └─────────────────────────────────────────────────────────────────────┘
-  popular movies  ↓: browse
-  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚
-  ▞▚ covers ▚▞  ▞▚ drawn in ▚  ▞▚ half-   ▚  ▞▚ blocks  ▚
-  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚  ▞▚▞▚▞▚▞▚▞▚▞▚
-  Hope            Spider-Man: Br…  Buddy           Obsession
-  2026 · ★ 3.2    2026 · ★ 4.0     2026 · ★ 3.1    2026 · ★ 4.1
- Enter: search   ↓: covers   Ctrl+P: torrents/catalog   /: commands   ?: help
-```
+No boxes, no pictures, no background of its own: torflix draws in your terminal's colours, so a transparent terminal stays transparent. Section names sit in the gutter, and the rule beside them lights up next to the row under the cursor.
 
 ```
- ▶ torflix  stream torrents in your terminal           engine: online
-┌ results — 'breaking bad s03' (42) ───────────────────────────────────┐
-│ title                          size       seed  leech  imdb  indexer │
-│▶ Breaking Bad S03 Complete ...  12.4 GiB   312    28         1337x   │
-│  Breaking Bad S03E01 ...         450 MiB   198    12         apibay  │
-│  Breaking Bad S03 BluRay ...    8.2 GiB    95     4          Knaben  │
-└──────────────────────────────────────────────────────────────────────┘
-┌ filter — /: edit   Esc: clear ───────────────────────────────────────┐
-│  › bluray                                                            │
-└──────────────────────────────────────────────────────────────────────┘
- /: filter   f: files   Enter: stream   d: download   o: sort   s: new search
+ torflix                                                         ↓ 3.9 MiB/s
+
+      search │  press any letter to search                          catalog
+             │
+      browse │  popular movies                                    50 titles
+             │  The Odyssey  2026                                       4.3
+             ┃  The End of Oak Street  2026                             3.0
+             │  Heart of the Beast  2026                                3.3
+             │  Project Hail Mary  2026                                 4.3
+
+               enter open   tab next list   d download   f star   ? keys
+```
+
+A series opens as one page: what it is, what it's about, then every season in one list.
+
+```
+      series │  From
+             │  2022 · 5 seasons · 51 min · Drama, Fantasy, Horror
+             │  with Harold Perrineau, Catalina Sandino Moreno, David Alpay
+             │
+             │  A town with a hidden secret experiences strange occurrences
+             │  that intensify at night. …
+             │
+    season 1 │    1  Long Day's Journey Into Night
+             ┃    2  The Way Things Are Now
+             │    3  Choosing Day
+```
+
+Downloads are grouped by where they are, and the one under the cursor opens up to show where it's going and how far each file has got.
+
+```
+ downloading ┃  Big Buck Bunny            ━━━━━━━━━━──────     64%      2m left
+             │    ~/Downloads/torflix/Big Buck Bunny
+             │    168.5/263.6 MiB downloaded · 3.9 MiB/s · 41 peers
+             │    Big Buck Bunny.mp4      ━━━━━━━━━━──────     64%    263.3 MiB
+             │    poster.jpg              ━━━━━━━━━━━━━━━━    100%    303.1 KiB
+             │
+        done │  The Night House (2020) [1080p] [BluRay]                 2.0 GiB
 ```
 
 ## How it works
@@ -94,7 +109,7 @@ torflix -d /mnt/nas/movies "magnet:?xt=urn:btih:..."
 | `Ctrl+U` | clear query |
 | `Tab` | go to downloads view |
 | `Ctrl+P` | switch what the box searches: torrents ↔ catalog |
-| `↓` | move into the covers below the search box |
+| `↓` | move into the list below the search box |
 | `Ctrl+J` | downloads (from any screen) |
 | `Ctrl+H` | history (from any screen) |
 | `/` | slash commands (`/browse`, `/favorites`, `/tv`, …) |
@@ -218,7 +233,6 @@ set -gx TORFLIX_PROWLARR_APIKEY "your_api_key_here"
 | `TORFLIX_PROWLARR_APIKEY` | — | Prowlarr API key |
 | `TORFLIX_JACKETT_URL` | — | Jackett base URL |
 | `TORFLIX_JACKETT_APIKEY` | — | Jackett API key |
-| `TORFLIX_SIXEL` | auto | `0` forces half-block covers, `1` forces sixel pictures |
 | `TORFLIX_OMDB_KEY` | — | [OMDb API key](https://www.omdbapi.com/apikey.aspx) for IMDb + RT ratings |
 | `TORFLIX_PLAYER` | auto | Player override (e.g. `mpv --fullscreen`) |
 | `TORFLIX_DOWNLOAD_DIR` | `~/Downloads/torflix` | Permanent download directory (also settable per-session with `-d <path>`, or in `/settings`) |
@@ -251,11 +265,7 @@ When streaming from a multi-file torrent (a season pack, say), torflix fetches o
 
 ## Catalog mode, subtitles & resume
 
-Press `Ctrl+P` on the home screen to search the **catalog** instead of torrent indexers. It uses [Stremio addons](https://github.com/Stremio/stremio-addon-sdk): titles, posters and ratings come from Cinemeta, and a series opens with its seasons and episodes.
-
-Covers are **real pictures** where the terminal can draw them. At startup torflix asks the terminal what it supports; if the reply says sixel — foot, xterm, WezTerm, Konsole, contour, mlterm and others — each cover is rendered to the exact pixel size its cells cover and written as a sixel image. The palette is picked out of the picture itself by median cut rather than from a fixed colour cube, which is what keeps skin tones and dark scenes from banding.
-
-Terminals that can't do sixel fall back to half-block characters: one character cell carries two pixels, its foreground colour painting the top and its background the bottom. That needs no graphics protocol and works anywhere 24-bit colour does, at a fraction of the detail — a 16-cell cover is 16×24 pixels as blocks against roughly 192×312 as a picture.
+Press `Ctrl+P` on the home screen to search the **catalog** instead of torrent indexers. It uses [Stremio addons](https://github.com/Stremio/stremio-addon-sdk): titles, summaries and ratings come from Cinemeta, and a series opens with its summary and every season's episodes in one list.
 
 ### Your Letterboxd watchlist
 
@@ -265,22 +275,21 @@ Terminals that can't do sixel fall back to half-block characters: one character 
 
 Adds your watchlist as a list on the home row, after Cinemeta's own — `Tab` cycles to it. `/sync` fetches it again; otherwise it's kept for six hours.
 
-Letterboxd's write API is invite-only, but a public watchlist is ordinary HTML: `letterboxd.com/<user>/watchlist/page/<n>/` lists 28 films a page, each carrying its name, year and slug in the markup. That's enough to find the film in Cinemeta afterwards, so a watchlist of 650 films costs 23 gzipped pages (~23 KB each) and no per-film request. Each film is then matched to a real title in the background, but only for the tiles actually on screen, so the rest of the list costs nothing until you scroll to it. The year settles which *Carrie* you meant.
+Letterboxd's write API is invite-only, but a public watchlist is ordinary HTML: `letterboxd.com/<user>/watchlist/page/<n>/` lists 28 films a page, each carrying its name, year and slug in the markup. That's enough to find the film in Cinemeta afterwards, so a watchlist of 650 films costs 23 gzipped pages (~23 KB each) and no per-film request. Each film is then matched to a real title in the background, but only for the films near the cursor, so the rest of the list costs nothing until you scroll to it. The year settles which *Carrie* you meant.
 
-Once matched, a watchlist film behaves like any other title: cover, ★ Letterboxd rating, `Enter` for streams, `d` / `D` to download. It's read-only — torflix can't tick films off your list — and the watchlist has to be public, or Letterboxd returns a 404 and torflix says so.
+Once matched, a watchlist film behaves like any other title: Letterboxd rating, `Enter` for streams, `d` / `D` to download. It's read-only — torflix can't tick films off your list — and the watchlist has to be public, or Letterboxd returns a 404 and torflix says so.
 
 ### Choosing where a download goes
 
 `D` opens a folder picker rather than a prompt to type a path: the folders inside the download folder, one per line, with the folder you're standing in as the first row. `↑↓` moves, `Enter` or `→` goes into a folder, `←` goes back up, `u` takes the folder on screen whatever is highlighted, and the five folders used most recently are offered at the top until you walk somewhere. `t` still gives you the text prompt if you would rather type, and `Esc` cancels. The download gets its own folder inside whichever one you choose.
 
-Set `TORFLIX_SIXEL=0` to force the half-blocks, or `=1` to insist on pictures if the probe gets it wrong. Inside tmux or screen the fallback is always used. Covers are cached under `~/.cache/torflix/posters`.
-
-Each cover carries its ★ **Letterboxd** rating out of five, in green, and so does a title's details. Letterboxd has no public API, so torflix does what [digital-drop-movies](https://digital-drop-movies.netlify.app/) does: `letterboxd.com/imdb/<id>/` redirects to the film's page, which embeds its `ratingValue` and `ratingCount` as JSON-LD. The page is ~310 KB, but gzipped it's about 43 KB — the size of a poster — so it is asked for compressed, fetched only for covers actually on screen (at most six covers and ratings at a time), and cached for a week under `~/.cache/torflix/letterboxd`.
+Each title in a list carries its **Letterboxd** rating out of five, in green, and so does a title's page. Letterboxd has no public API, so torflix does what [digital-drop-movies](https://digital-drop-movies.netlify.app/) does: `letterboxd.com/imdb/<id>/` redirects to the film's page, which embeds its `ratingValue` and `ratingCount` as JSON-LD. The page is ~310 KB, but gzipped it's about 43 KB — so it is asked for compressed, fetched only for titles near the cursor (at most six at a time), and cached for a week under `~/.cache/torflix/letterboxd`.
 
 | Key (details view) | Action |
 |-----|--------|
-| `Enter` | pick a season → episode → play a stream |
-| `Tab` / `←` `→` | move between the seasons, episodes and streams panes |
+| `↑` `↓` | move through the episodes, season after season |
+| `Enter` | find sources for the episode → play a source |
+| `Esc` | back from the sources to the episodes, then out |
 | `f` | star / unstar |
 | `d` | download the selected stream |
 | `D` | pick the folder to download it into |
