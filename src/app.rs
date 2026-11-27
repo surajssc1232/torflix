@@ -993,9 +993,11 @@ impl App {
         self.picker_enter();
     }
 
-    /// Keep the folder at the top of the picker's recent list.
+    /// Keep the folder at the top of the picker's recent list, and make it the
+    /// download folder, so a plain `d` goes there too until `D` picks another.
     fn remember_dest(&mut self, folder: &std::path::Path) {
         let as_text = crate::config::tilde(folder);
+        self.config.download_dir = Some(as_text.clone());
         self.config.recent_dests.retain(|d| *d != as_text);
         self.config.recent_dests.insert(0, as_text);
         self.config.recent_dests.truncate(crate::picker::RECENTS);
@@ -3411,6 +3413,8 @@ mod tests {
         app.remember_dest(std::path::Path::new("/tmp/d3"));
         assert_eq!(app.config.recent_dests[0], "/tmp/d3");
         assert_eq!(app.config.recent_dests.iter().filter(|d| *d == "/tmp/d3").count(), 1);
+        // And a plain `d` goes to the folder `D` picked last.
+        assert_eq!(app.config.download_dir.as_deref(), Some("/tmp/d3"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
