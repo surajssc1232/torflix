@@ -203,6 +203,17 @@ pub enum Load<T> {
     Failed(String),
 }
 
+/// A list of titles, filled in the background.
+pub type TitleList = Arc<Mutex<Load<Vec<MetaItem>>>>;
+
+/// A list on screen waiting for its Letterboxd order. `sorted` arrives once
+/// every score is in, and is applied on the main thread so the cursor can stay
+/// on the title it was on.
+struct Rerank {
+    slot: TitleList,
+    sorted: Option<Vec<MetaItem>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Episodes,
@@ -395,6 +406,8 @@ pub struct App {
     watchlist_refresh: bool,
     /// Letterboxd ratings for titles on screen, keyed by IMDb id.
     pub lb_ratings: Arc<Mutex<HashMap<String, Load<Option<letterboxd::Rating>>>>>,
+    /// Lists being re-ranked by Letterboxd score in the background.
+    reranks: Arc<Mutex<Vec<Rerank>>>,
     /// Covers and ratings being fetched right now, so a screenful of tiles
     /// doesn't open thirty connections at once. The rest start on later frames.
     inflight: Arc<std::sync::atomic::AtomicUsize>,
@@ -487,6 +500,7 @@ impl App {
             home_list: 0,
             home_selected: 0,
             lb_ratings: Arc::new(Mutex::new(HashMap::new())),
+            reranks: Arc::new(Mutex::new(Vec::new())),
             resolving: Arc::new(Mutex::new(HashSet::new())),
             watchlist_refresh: false,
             inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1572,16 +1586,23 @@ impl App {
         }
     }
 
-    fn load_catalog(
-        &mut self,
-        title: String,
-        job: impl FnOnce() -> anyhow::Result<Vec<MetaItem>> + Send + 'static,
-    ) {
+    /// Switch to the catalog view with an empty list called `title`, for a
+    /// background job to fill.
+    fn show_catalog(&mut self, title: String) -> TitleList {
         let slot = Arc::new(Mutex::new(Load::Loading));
         self.catalog = Arc::clone(&slot);
         self.catalog_title = title;
         self.catalog_selected = 0;
         self.view = View::Discover;
+        slot
+    }
+
+    fn load_catalog(
+        &mut self,
+        title: String,
+        job: impl FnOnce() -> anyhow::Result<Vec<MetaItem>> + Send + 'static,
+    ) {
+        let slot = self.show_catalog(title);
         thread::spawn(move || {
             let result = match job() {
                 Ok(items) => Load::Ready(items),
@@ -1623,13 +1644,68 @@ impl App {
         self.home_title = target.label.to_lowercase();
         let slot = Arc::new(Mutex::new(Load::Loading));
         self.home = Arc::clone(&slot);
+        self.fetch_browse_list(slot, target);
+    }
+
+    /// Fill `slot` with a browse list. Top-rated films show up in IMDb order
+    /// first, then move into Letterboxd order once every score is in.
+    fn fetch_browse_list(&self, slot: TitleList, target: stremio::CatalogTarget) {
+        let rerank = target.ranked_by_letterboxd();
+        if rerank {
+            self.reranks.lock().unwrap().push(Rerank { slot: Arc::clone(&slot), sorted: None });
+        }
+        let (reranks, ratings) = (Arc::clone(&self.reranks), Arc::clone(&self.lb_ratings));
         thread::spawn(move || {
-            let result = match stremio::catalog(&target) {
-                Ok(items) => Load::Ready(items),
-                Err(e) => Load::Failed(format!("{e:#}")),
+            let items = match stremio::catalog(&target) {
+                Ok(items) => items,
+                Err(e) => {
+                    *slot.lock().unwrap() = Load::Failed(format!("{e:#}"));
+                    reranks.lock().unwrap().retain(|r| !Arc::ptr_eq(&r.slot, &slot));
+                    return;
+                }
             };
-            *slot.lock().unwrap() = result;
+            *slot.lock().unwrap() = Load::Ready(items.clone());
+            if rerank {
+                let sorted = rank_by_letterboxd(items, &ratings);
+                if let Some(r) = reranks.lock().unwrap().iter_mut().find(|r| Arc::ptr_eq(&r.slot, &slot)) {
+                    r.sorted = Some(sorted);
+                }
+            }
         });
+    }
+
+    /// Is `slot` still waiting for its Letterboxd order?
+    pub fn reranking(&self, slot: &TitleList) -> bool {
+        self.reranks.lock().unwrap().iter().any(|r| Arc::ptr_eq(&r.slot, slot))
+    }
+
+    /// Put re-ranked lists on screen, keeping the cursor on the title it was
+    /// on — unless it hadn't moved, in which case it stays on the new top.
+    fn apply_reranks(&mut self) {
+        let done: Vec<Rerank> = {
+            let mut all = self.reranks.lock().unwrap();
+            // A list that's been replaced has nobody waiting on it.
+            all.retain(|r| Arc::ptr_eq(&r.slot, &self.home) || Arc::ptr_eq(&r.slot, &self.catalog));
+            let (done, waiting): (Vec<_>, Vec<_>) = all.drain(..).partition(|r| r.sorted.is_some());
+            *all = waiting;
+            done
+        };
+        for r in done {
+            let Some(sorted) = r.sorted else { continue };
+            let cursor =
+                if Arc::ptr_eq(&r.slot, &self.home) { &mut self.home_selected } else { &mut self.catalog_selected };
+            let mut list = r.slot.lock().unwrap();
+            if *cursor > 0 {
+                let id = match &*list {
+                    Load::Ready(old) => old.get(*cursor).map(|m| m.id.clone()),
+                    _ => None,
+                };
+                if let Some(at) = id.and_then(|id| sorted.iter().position(|m| m.id == id)) {
+                    *cursor = at;
+                }
+            }
+            *list = Load::Ready(sorted);
+        }
     }
 
     /// Tab while the covers have focus: the next browse list.
@@ -1848,7 +1924,8 @@ impl App {
         let which = which % targets.len();
         self.browse_idx = Some(which);
         let target = targets[which].clone();
-        self.load_catalog(target.label.to_string(), move || stremio::catalog(&target));
+        let slot = self.show_catalog(target.label.to_string());
+        self.fetch_browse_list(slot, target);
     }
 
     /// `b` in a /browse list: the next list.
@@ -1959,8 +2036,22 @@ impl App {
         }
     }
 
+    /// Streams for one episode, or for a film. For a series, episode 0 means the
+    /// whole season: packs only, downloaded whole.
     fn load_streams(&mut self, season: usize, episode: usize) {
         let addons = self.addons.clone();
+        let pack = episode == 0 && self.details.as_ref().map_or(false, |d| d.item.is_series());
+        // Addons answer per episode, and list the packs holding it among the
+        // rest, so ask for the season's first episode.
+        let probe = if pack {
+            self.details_seasons()
+                .iter()
+                .find(|s| s.number == season)
+                .and_then(|s| s.episodes.first())
+                .map_or(1, |e| e.number)
+        } else {
+            episode
+        };
         let Some(d) = self.details.as_mut() else { return };
         if d.streams_for == Some((season, episode)) {
             return;
@@ -1973,18 +2064,27 @@ impl App {
         let query = indexer_query(&d.item, season, episode);
         let name = d.item.name.clone();
         let year = d.item.year_label();
+        let series = d.item.is_series();
         thread::spawn(move || {
-            let (mut streams, mut errors) = stremio::streams(&addons, &kind, &id, season, episode);
-            // No stream addon, or nothing from it: use torflix's own torrent search.
-            if streams.is_empty() {
+            let (mut streams, mut errors) = stremio::streams(&addons, &kind, &id, season, probe);
+            if pack {
+                streams = season_packs(streams, season);
+            }
+            // No stream addon, or nothing from it: use torflix's own torrent
+            // search. Packs are scarcer than episodes, so for those always.
+            if streams.is_empty() || pack {
                 let backend = search::backend_from_env().expect("backend_from_env always returns Some");
                 let partial = Arc::new(Mutex::new(Vec::new()));
                 match search::search(&backend, &query, &partial) {
-                    Ok(results) => streams = streams_from_results(results, &name, &year, season, episode),
+                    Ok(results) => {
+                        streams.extend(streams_from_results(results, &name, &year, series, season, episode));
+                        stremio::rank(&mut streams);
+                    }
                     Err(e) => errors.push(format!("torrent search: {e:#}")),
                 }
                 if streams.is_empty() && errors.is_empty() {
-                    errors.push(format!("no torrents found for '{query}' — press t for a broader search"));
+                    let what = if pack { "season packs" } else { "torrents" };
+                    errors.push(format!("no {what} found for '{query}' — press t for a broader search"));
                 }
             }
             let result = if streams.is_empty() && !errors.is_empty() {
@@ -2069,6 +2169,27 @@ impl App {
         }
     }
 
+    /// `S`: find torrents holding the whole season under the cursor, to
+    /// download in one go.
+    pub fn details_season_pack(&mut self) {
+        let Some(d) = self.details.as_ref() else { return };
+        if !d.item.is_series() {
+            return;
+        }
+        let season = match d.streams_for {
+            Some((s, _)) if d.pane == Pane::Streams => Some(s),
+            _ => self.details_seasons().get(d.season_idx).map(|s| s.number),
+        };
+        let Some(season) = season else {
+            self.status = "⧗ still loading the seasons".into();
+            return;
+        };
+        self.load_streams(season, 0);
+        if let Some(d) = self.details.as_mut() {
+            d.pane = Pane::Streams;
+        }
+    }
+
     /// Esc: back a pane, then out to the list.
     pub fn details_back(&mut self) {
         let series = self.details.as_ref().map_or(false, |d| d.item.is_series());
@@ -2098,7 +2219,10 @@ impl App {
     fn playing_label(&self) -> Option<String> {
         let d = self.details.as_ref()?;
         let (s, e) = d.streams_for?;
-        if d.item.is_series() && e > 0 {
+        if d.item.is_series() && e == 0 {
+            // A season pack: this also names the folder it downloads into.
+            Some(format!("{} S{s:02}", d.item.name))
+        } else if d.item.is_series() {
             let title = self
                 .details_seasons()
                 .iter()
@@ -2131,7 +2255,8 @@ impl App {
             kind: d.item.kind.clone(),
             id: d.item.id.clone(),
             season,
-            episode,
+            // A pack plays from its first episode.
+            episode: if d.item.is_series() { episode.max(1) } else { episode },
             lang: self.config.subtitle_lang.clone(),
             release: stream.release.clone(),
         };
@@ -2205,6 +2330,9 @@ impl App {
     pub fn search_torrents_for_details(&mut self) {
         let Some(d) = self.details.as_ref() else { return };
         let q = match (d.item.is_series(), self.current_episode()) {
+            (true, _) if d.pane == Pane::Streams && matches!(d.streams_for, Some((_, 0))) => {
+                format!("{} S{:02}", d.item.name, d.streams_for.map_or(0, |(s, _)| s))
+            }
             (true, Some(ep)) => format!("{} S{:02}E{:02}", d.item.name, ep.season, ep.number),
             _ => format!("{} {}", d.item.name, d.item.year_label()),
         };
@@ -2412,6 +2540,7 @@ impl App {
     pub fn poll_background(&mut self) {
         self.recover_engine();
         self.poll_awaiting_streams();
+        self.apply_reranks();
         let installed = self.installed_addon.lock().unwrap().take();
         if let Some(addon) = installed {
             let (name, caps) = (addon.name.clone(), addon.capabilities());
@@ -2876,10 +3005,61 @@ impl PlayOpts {
     }
 }
 
-/// What to ask the torrent indexers for: "The Office S01E03" or "Inception 2010".
+/// `items` best-first by Letterboxd score, fetching the ones not known yet a
+/// few at a time. Scores land in `ratings` as they come, so the numbers fill in
+/// on screen before the order changes. Unrated titles keep their order, last.
+fn rank_by_letterboxd(items: Vec<MetaItem>, ratings: &Arc<Mutex<HashMap<String, Load<Option<letterboxd::Rating>>>>>) -> Vec<MetaItem> {
+    const WORKERS: usize = 6;
+    let todo: Vec<String> = {
+        let mut known = ratings.lock().unwrap();
+        let todo: Vec<String> = items
+            .iter()
+            .filter(|m| m.id.starts_with("tt") && !matches!(known.get(&m.id), Some(Load::Ready(_))))
+            .map(|m| m.id.clone())
+            .collect();
+        // Marked as loading so the screen doesn't fetch them a second time.
+        for id in &todo {
+            known.entry(id.clone()).or_insert(Load::Loading);
+        }
+        todo
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..WORKERS.min(todo.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(id) = todo.get(i) else { break };
+                let found = letterboxd::fetch(id).ok().flatten();
+                ratings.lock().unwrap().insert(id.clone(), Load::Ready(found));
+            });
+        }
+    });
+    let known = ratings.lock().unwrap();
+    let score = |m: &MetaItem| match known.get(&m.id) {
+        Some(Load::Ready(Some(r))) => Some(r.score),
+        _ => None,
+    };
+    sort_by_score(items, score)
+}
+
+/// Highest score first; titles without one keep their order, after the rest.
+fn sort_by_score(mut items: Vec<MetaItem>, score: impl Fn(&MetaItem) -> Option<f64>) -> Vec<MetaItem> {
+    items.sort_by(|a, b| match (score(a), score(b)) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    items
+}
+
+/// What to ask the torrent indexers for: "The Office S01E03", "The Office S01"
+/// for the whole season, or "Inception 2010".
 fn indexer_query(item: &MetaItem, season: usize, episode: usize) -> String {
     if item.is_series() && episode > 0 {
         format!("{} S{season:02}E{episode:02}", item.name)
+    } else if item.is_series() {
+        format!("{} S{season:02}", item.name)
     } else {
         format!("{} {}", item.name, item.year_label()).trim().to_string()
     }
@@ -2915,9 +3095,15 @@ fn title_matches(release: &str, name: &str, year: &str, series: bool) -> bool {
         _ => true,
     };
     let rest = &words[name_words.len()..];
+    // "s01e03", or a pack's "s01" / "season" / "complete".
+    let season_word = |w: &str| {
+        stremio::parse_season_episode(w).is_some()
+            || matches!(w, "season" | "seasons" | "complete")
+            || w.strip_prefix('s').map_or(false, |n| (1..=2).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit()))
+    };
     if series {
         for w in rest {
-            if stremio::parse_season_episode(w).is_some() {
+            if season_word(w) {
                 return true;
             }
             if !(COUNTRIES.contains(w) || (is_year(w) && right_year(w))) {
@@ -2930,17 +3116,46 @@ fn title_matches(release: &str, name: &str, year: &str, series: bool) -> bool {
     }
 }
 
+/// Stream-addon results that are whole-season packs, set to fetch every file
+/// rather than the one episode the addon pointed into.
+fn season_packs(streams: Vec<Stream>, season: usize) -> Vec<Stream> {
+    streams
+        .into_iter()
+        .filter(|s| stremio::is_season_pack(&s.release, season))
+        .filter_map(|mut s| {
+            match &mut s.source {
+                Source::Torrent { file_idx, .. } => *file_idx = None,
+                Source::Http { .. } => return None,
+            }
+            // The addon gave the size of the episode it pointed at, not the pack's.
+            s.size = None;
+            Some(s)
+        })
+        .collect()
+}
+
 /// Indexer results for a catalog title, as streams. Episodes keep only exact
 /// SxxEyy releases: a season pack would need the right file picked out of it.
-fn streams_from_results(results: Vec<SearchResult>, name: &str, year: &str, season: usize, episode: usize) -> Vec<Stream> {
+/// Episode 0 of a series is the whole season, so only packs holding it.
+fn streams_from_results(
+    results: Vec<SearchResult>,
+    name: &str,
+    year: &str,
+    series: bool,
+    season: usize,
+    episode: usize,
+) -> Vec<Stream> {
     let mut streams: Vec<Stream> = results
         .into_iter()
         .filter_map(|r| {
             let info_hash = progress::info_hash_of(r.magnet.as_deref()?)?;
-            if !title_matches(&r.title, name, year, episode > 0) {
+            if !title_matches(&r.title, name, year, series) {
                 return None;
             }
-            if episode > 0 && stremio::parse_season_episode(&r.title) != Some((season, episode)) {
+            if series && episode > 0 && stremio::parse_season_episode(&r.title) != Some((season, episode)) {
+                return None;
+            }
+            if series && episode == 0 && !stremio::is_season_pack(&r.title, season) {
                 return None;
             }
             Some(Stream {
@@ -3359,7 +3574,7 @@ mod tests {
             result("At.The.Office.Microwave.S01E03.720p.HEVC.x265", &h('j'), 30),
             result("Joe and Davids Magical Sitcom Tour S01E03 The Office", &h('k'), 30),
         ];
-        let s = streams_from_results(results, "The Office", "2005–2013", 1, 3);
+        let s = streams_from_results(results, "The Office", "2005–2013", true, 1, 3);
         let releases: Vec<&str> = s.iter().map(|x| x.release.as_str()).collect();
         assert_eq!(
             releases,
@@ -3381,17 +3596,66 @@ mod tests {
             result("Inception 1999 VHS", &h('d'), 30),
             result("Inception 1080p no year", &h('e'), 30),
         ];
-        let s = streams_from_results(results, "Inception", "2010", 0, 0);
+        let s = streams_from_results(results, "Inception", "2010", false, 0, 0);
         let mut releases: Vec<&str> = s.iter().map(|x| x.release.as_str()).collect();
         releases.sort();
         assert_eq!(releases, ["Inception 2011 720p", "Inception.2010.1080p.BluRay"], "year within one, right after the title");
     }
 
     #[test]
+    fn letterboxd_order_puts_unrated_titles_last_in_their_order() {
+        let items = ["a", "b", "c", "d", "e"].map(|n| item(n, "movie", "2000")).to_vec();
+        let scores = |m: &MetaItem| match m.name.as_str() {
+            "a" => Some(3.9),
+            "c" => Some(4.6),
+            "e" => Some(4.1),
+            _ => None,
+        };
+        let names: Vec<String> = sort_by_score(items, scores).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["c", "e", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn a_whole_season_keeps_only_packs_holding_it() {
+        let h = |c: char| c.to_string().repeat(40);
+        let results = vec![
+            result("The.Office.US.S02.1080p.WEB", &h('a'), 50),
+            result("The Office S02E04 1080p", &h('b'), 90),
+            result("The Office S01-S09 Complete 720p", &h('c'), 40),
+            result("The.Office.S03.1080p", &h('d'), 80),
+            result("The Office Movers S02 1080p", &h('e'), 30),
+        ];
+        let s = streams_from_results(results, "The Office", "2005–2013", true, 2, 0);
+        let mut releases: Vec<&str> = s.iter().map(|x| x.release.as_str()).collect();
+        releases.sort();
+        assert_eq!(releases, ["The Office S01-S09 Complete 720p", "The.Office.US.S02.1080p.WEB"]);
+        assert!(s.iter().all(|x| x.file_idx().is_none()), "packs download whole");
+    }
+
+    #[test]
+    fn addon_packs_lose_their_file_index() {
+        let stream = |release: &str, file_idx| Stream {
+            addon: "Torrentio".into(),
+            source: Source::Torrent { info_hash: "a".repeat(40), file_idx, trackers: Vec::new() },
+            release: release.into(),
+            quality: None,
+            codec: None,
+            languages: None,
+            size: None,
+            seeders: None,
+            origin: None,
+        };
+        let packs = season_packs(vec![stream("Show S01 1080p", Some(3)), stream("Show S01E01 1080p", Some(0))], 1);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].file_idx(), None);
+    }
+
+    #[test]
     fn show_title_matching() {
         assert!(title_matches("The Office US S01E03 Health Care", "The Office", "2005–2013", true));
         assert!(title_matches("The.Office.2005.S01E03.720p", "The Office", "2005–2013", true));
-        assert!(!title_matches("The.Office.S01.Complete", "The Office", "2005–2013", true), "no episode tag");
+        assert!(title_matches("The.Office.S01.Complete", "The Office", "2005–2013", true), "a season tag will do");
+        assert!(!title_matches("The.Office.1080p.WEB", "The Office", "2005–2013", true), "no season or episode tag");
         assert!(!title_matches("The Office", "The Office", "2005", true), "nothing after the name");
         assert!(title_matches("Grey's Anatomy S02E01", "Grey's Anatomy", "2005", true), "punctuation in the name");
     }

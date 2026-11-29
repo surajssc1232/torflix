@@ -494,6 +494,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                         KeyCode::Char('D') => app.prompt_download_dest(),
                         KeyCode::Char('f') => app.toggle_favorite(),
                         KeyCode::Char('t') => app.search_torrents_for_details(),
+                        KeyCode::Char('S') => app.details_season_pack(),
                         _ => {}
                     },
                     View::Tv if app.tv_filter_active => match key.code {

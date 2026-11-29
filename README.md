@@ -267,6 +267,10 @@ When streaming from a multi-file torrent (a season pack, say), torflix fetches o
 
 Press `Ctrl+P` on the home screen to search the **catalog** instead of torrent indexers. It uses [Stremio addons](https://github.com/Stremio/stremio-addon-sdk): titles, summaries and ratings come from Cinemeta, and a series opens with its summary and every season's episodes in one list.
 
+**A whole season at once**: on a series, put the cursor on any episode of the season you want and press `S`. torflix lists the torrents that hold that whole season (`S02`, `Season 2`, `S01-S05`, `Complete Series`), from your stream addons and the torrent sites both. `d` downloads every episode into one folder, `Breaking Bad S02`, and `D` lets you pick where. `Enter` streams the pack from its first episode, and `t` searches the torrent sites for `<show> S02` if nothing turns up.
+
+**Top rated movies** are ranked by their Letterboxd score, the number shown beside each one, not by Cinemeta's IMDb order. The list appears straight away and reorders a few seconds later, once every score is in. Scores are cached for a week, so after that it opens already sorted. Top rated *series* keep Cinemeta's order, since Letterboxd rates films and most shows have no score there.
+
 ### Your Letterboxd watchlist
 
 ```

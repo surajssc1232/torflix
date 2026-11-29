@@ -536,6 +536,15 @@ pub fn browse_targets(addons: &[Addon]) -> Vec<CatalogTarget> {
     .collect()
 }
 
+impl CatalogTarget {
+    /// Cinemeta ranks its top-rated films by IMDb, but the score torflix shows
+    /// is Letterboxd's, so that list gets re-ranked by it. Series stay as they
+    /// are: Letterboxd rates films, and most shows have no score there.
+    pub fn ranked_by_letterboxd(&self) -> bool {
+        self.id == "imdbRating" && self.kind == "movie"
+    }
+}
+
 pub fn catalog(target: &CatalogTarget) -> Result<Vec<MetaItem>> {
     let url = format!("{}/catalog/{}/{}.json", target.base, target.kind, target.id);
     Ok(metas_from(&get_json(&url)?))
@@ -1208,6 +1217,46 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Is `release` a pack that holds all of season `season`? "Show S02 1080p",
+/// "Show Season 2", "Show S01-S04" and "Show Complete Series" are; a single
+/// episode isn't.
+pub fn is_season_pack(release: &str, season: usize) -> bool {
+    if parse_season_episode(release).is_some() {
+        return false;
+    }
+    let lower = release.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let num = |w: &str| -> Option<usize> {
+        if w.len() <= 2 && w.chars().all(|c| c.is_ascii_digit()) {
+            w.parse().ok()
+        } else {
+            None
+        }
+    };
+    let tag = |w: &str| w.strip_prefix('s').and_then(num);
+    let mut covered = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let (first, next) = if let Some(n) = tag(words[i]) {
+            (n, i + 1)
+        } else if let (true, Some(n)) = (matches!(words[i], "season" | "seasons"), words.get(i + 1).and_then(|w| num(w))) {
+            (n, i + 2)
+        } else {
+            i += 1;
+            continue;
+        };
+        // The separator is gone, so "S01-S04", "S01-04" and "Season 1-4" all
+        // leave a second, larger number right behind the first.
+        let last = words.get(next).and_then(|w| tag(w).or_else(|| num(w))).filter(|&n| n > first);
+        covered.push(first..=last.unwrap_or(first));
+        i = next + usize::from(last.is_some());
+    }
+    if covered.is_empty() {
+        return words.contains(&"complete");
+    }
+    covered.iter().any(|r| r.contains(&season))
+}
+
 // ---------------------------------------------------------------------------
 // Lenient deserializers: addons disagree on whether numbers are strings, and
 // whether lists are arrays, comma-separated strings, or arrays of objects.
@@ -1541,6 +1590,20 @@ mod tests {
         assert_eq!(parse_season_episode("Breaking Bad (2008) S01 (2160p)\nBreaking Bad S01E01.mkv"), Some((1, 1)));
         assert_eq!(parse_season_episode("Complete S01-S05 1080p x264"), None);
         assert_eq!(parse_season_episode("Movie.2010.1080p.x264"), None);
+    }
+
+    #[test]
+    fn season_packs() {
+        assert!(is_season_pack("Breaking.Bad.S02.1080p.BluRay.x264", 2));
+        assert!(!is_season_pack("Breaking.Bad.S02.1080p.BluRay.x264", 3), "another season");
+        assert!(is_season_pack("Breaking Bad Season 3 Complete 720p", 3));
+        assert!(is_season_pack("Breaking Bad S01-S05 Complete 1080p", 4), "a range");
+        assert!(is_season_pack("Breaking Bad S01-05 2160p", 5));
+        assert!(is_season_pack("Breaking Bad Seasons 1-5 BluRay", 2));
+        assert!(is_season_pack("Breaking Bad The Complete Series 1080p", 4), "no season named");
+        assert!(!is_season_pack("Breaking.Bad.S02E03.1080p", 2), "one episode");
+        assert!(!is_season_pack("Breaking Bad 1080p WEB", 1), "nothing says it's a pack");
+        assert!(!is_season_pack("Show S01 1080p DDP5 1 x264", 2), "audio channels aren't a range end");
     }
 
     #[test]

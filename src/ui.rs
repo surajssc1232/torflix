@@ -360,6 +360,14 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("esc", "back"),
             ("?", "keys"),
         ],
+        View::Details if app.details.as_ref().map_or(false, |d| d.item.is_series()) => vec![
+            ("enter", "sources"),
+            ("S", "whole season"),
+            ("f", "star"),
+            ("t", "torrents"),
+            ("esc", "back"),
+            ("?", "keys"),
+        ],
         View::Details => vec![("enter", "sources"), ("f", "star"), ("t", "torrents"), ("esc", "back"), ("?", "keys")],
         View::Tv if app.tv_filter_active => vec![("enter", "keep"), ("esc", "clear")],
         View::Tv if app.tv_manage => vec![("a", "add"), ("x", "remove"), ("esc", "channels")],
@@ -542,10 +550,19 @@ fn draw_home(f: &mut Frame, page: &Page, app: &App) {
     let focused = !searching;
     let items = app.home_items();
     let name = if app.home_title.is_empty() { "browse" } else { app.home_title.as_str() };
-    rows.push(Row::new(plain(name.to_string())).label(label).right(muted(format!("{} titles", items.len()))));
+    rows.push(Row::new(plain(name.to_string())).label(label).right(muted(list_count(app, &app.home, items.len()))));
     let start = rows.len();
     title_rows(app, &mut rows, &items, app.home_selected, focused);
     flow(f, page, &rows, focused.then_some(start + app.home_selected), focused);
+}
+
+/// "50 titles", or what's still happening to them.
+fn list_count(app: &App, list: &crate::app::TitleList, n: usize) -> String {
+    if app.reranking(list) {
+        "ranking by Letterboxd…".to_string()
+    } else {
+        format!("{n} titles")
+    }
 }
 
 /// A row per title: its name and year, and its Letterboxd rating once known.
@@ -594,7 +611,7 @@ fn draw_discover(f: &mut Frame, page: &Page, app: &App) {
         }
     };
     let selected = app.catalog_selected.min(items.len() - 1);
-    let mut rows = vec![Row::new(bold(name)).label(label).right(muted(format!("{} titles", items.len()))), blank()];
+    let mut rows = vec![Row::new(bold(name)).label(label).right(muted(list_count(app, &app.catalog, items.len()))), blank()];
     let start = rows.len();
     title_rows(app, &mut rows, &items, selected, true);
     flow(f, page, &rows, Some(start + selected), true);
@@ -683,7 +700,11 @@ fn draw_details(f: &mut Frame, page: &Page, app: &App) {
 /// The streams found for the film, or for the episode picked. Answers the row
 /// the cursor is on.
 fn source_rows(rows: &mut Vec<Row>, d: &Details, seasons: &[crate::stremio::Season]) -> Option<usize> {
-    if let (true, Some((s, e))) = (d.item.is_series(), d.streams_for) {
+    if let (true, Some((s, 0))) = (d.item.is_series(), d.streams_for) {
+        let name = if s == 0 { "the specials".to_string() } else { format!("season {s}") };
+        rows.push(Row::new(vec![plain(format!("S{s:02}")), muted(format!("  {name}, whole — d downloads every episode"))]).label("season"));
+        rows.push(blank());
+    } else if let (true, Some((s, e))) = (d.item.is_series(), d.streams_for) {
         let title = seasons
             .iter()
             .find(|x| x.number == s)
@@ -1201,6 +1222,7 @@ fn draw_help_popup(f: &mut Frame, area: Rect) {
         row("↑↓", "move through the episodes, season after season"),
         row("enter", "find sources for the episode · play a source"),
         row("d / D", "download the source (D picks the folder)"),
+        row("S", "sources for the whole season, to download in one go"),
         row("t", "search the torrent sites for this title"),
         row("esc", "back from the sources, then out"),
         Line::default(),
